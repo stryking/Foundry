@@ -40,7 +40,7 @@ def cache_snapshot(path,scene=None):
 
 
 @contextmanager
-def cache_scope(path, snapshot, replay, scene=None):
+def cache_scope(path, snapshot, replay, scene=None, *, publish=True):
     previous=[]
     if replay:
         for module,name in caches():
@@ -55,7 +55,7 @@ def cache_scope(path, snapshot, replay, scene=None):
         success=True
     finally:
         for module,name,original,replacement in previous:
-            if success:
+            if success and publish:
                 for key in tuple(original):
                     if belongs(key,path,scene):original.pop(key)
                 original.update({k:v for k,v in replacement.items() if belongs(k,path,scene)})
@@ -71,6 +71,47 @@ def epoch(scene,path):return json.loads(scene.get(EPOCH,'{}')).get(str(path),'0'
 def floor_reads(scene,path):
     history=_histories.get(key(scene,path))
     return history.prepare(epoch(scene,path))[0] if history else {}
+
+
+@contextmanager
+def build_snapshot(scene, path):
+    """Read a historical draft without changing the live writers' baselines."""
+    history = _histories.get(key(scene, path))
+    reads, _, cached = history.prepare(epoch(scene, path)) if history else ({}, {}, {})
+    with cache_scope(path, cached, bool(reads), scene.session_uid, publish=False):
+        yield reads
+
+
+def restore_pending(scene, path):
+    history = _histories.get(key(scene, path))
+    return history is not None and epoch(scene, path) != history.disk
+
+
+@contextmanager
+def record_asset_save(scene, path, *, editor_open=False):
+    """Journal a normal asset export alongside prior explicit scenario saves."""
+    identity = key(scene, path)
+    history = _histories.get(identity)
+    if (history is None and not editor_open) or tags.current() is not None:
+        yield
+        return
+    if restore_pending(scene, path):
+        raise ValueError('Use Save Scenario Tag to publish the restored Blender state before saving this asset.')
+    if history is None:
+        history = tags.History(epoch(scene, path), path, cache_snapshot(path, scene.session_uid))
+    with tags.transaction(file_backed=history.file_backed) as scope:
+        yield
+        if not scope.committed:
+            return
+        # An independent edit still requires the editor's ordinary reload. Its
+        # bytes cannot be replaced by a checkpoint that predates that edit.
+        if any(p in history.expected and tags.revision(previous) != history.expected[p]
+               for p, (previous, _) in scope.committed.items()):
+            return
+        checkpoints = json.loads(scene.get(EPOCH, '{}'))
+        checkpoints[str(path)] = history.accept(scope, cache_snapshot(path, scene.session_uid))
+        scene[EPOCH] = json.dumps(checkpoints, sort_keys=True)
+        _histories[identity] = history
 
 
 def forget_external(scene,path):

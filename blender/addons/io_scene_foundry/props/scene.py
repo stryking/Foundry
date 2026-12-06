@@ -1759,6 +1759,7 @@ class NWO_ScenarioSky(PropertyGroup):
         self['path'] = utils.relative_path(path) if path and path != '.' else ''
 
     path: bpy.props.StringProperty(name="Sky Tag", description="Tag-relative path to a sky or scenery tag", update=clean_path, options=set())
+    imported_collection: bpy.props.PointerProperty(type=bpy.types.Collection, options={'HIDDEN'})
 
 
 class NWO_ZoneSets_ListItems(PropertyGroup):
@@ -3165,6 +3166,31 @@ class NWO_ScenePropertiesGroup(PropertyGroup):
     previous_active_animation_index: bpy.props.IntProperty(default=-1, options={'HIDDEN'})
     
     animations: bpy.props.CollectionProperty(type=NWO_AnimationPropertiesGroup)
+
+    def move_active_animation(self, target_index):
+        active_index = self.active_animation_index
+        step = 1 if target_index > active_index else -1
+        new_indices = {index: index - step for index in range(active_index + step, target_index + step, step)}
+        new_indices[active_index] = target_index
+
+        # Collection items are addressed by slot. Move cached leaves with their animations.
+        cached_leaves = {}
+        for index, new_index in new_indices.items():
+            animation = self.animations[index]
+            if animation in last_used_compo_leaf:
+                cached_leaves[new_index] = last_used_compo_leaf.pop(animation)
+
+        self.animations.move(active_index, target_index)
+        for index, leaf in cached_leaves.items():
+            last_used_compo_leaf[self.animations[index]] = leaf
+
+        previous_index = self.previous_active_animation_index
+        self.previous_active_animation_index = new_indices.get(previous_index, previous_index)
+        if self.keyframe_sync_active:
+            sync_index = self.keyframe_sync_animation_index
+            self.keyframe_sync_animation_index = new_indices.get(sync_index, sync_index)
+        # The selected animation is the same, so skip its playback update callback.
+        self['active_animation_index'] = target_index
     
     # exclude_first_frame: bpy.props.BoolProperty(options=set())
     # exclude_last_frame: bpy.props.BoolProperty(options=set())
@@ -3599,18 +3625,14 @@ class NWO_ScenePropertiesGroup(PropertyGroup):
         options=set(),
     )
     template_scenario: bpy.props.StringProperty(
-        name="Scenario Palettes Template",
-        description="Tag relative path to the scenario tag to use as a base if this asset does not already have one. Only palettes and camera effects/globals will be copied from the referenced scenario",
+        name="Scenario Template",
+        description="Scenario tag in this project's tags folder. Seeds a new scenario with palettes, globals and compatible authoring on its first export",
         update=template_scenario_clean_tag_path,
         options=set(),
     )
     
-    scenario_add_globals: bpy.props.BoolProperty(
-        name="Add Camera/Atmosphere Globals",
-        default=False,
-        options=set(),
-        description="Adds empty camera and atmosphere globals to the scenario if they do not exist. If a scenario template is in use then these will first be instead copied from the template scenario"
-    )
+    # Honour the old opt-in for existing blend files when creating their tags.
+    scenario_add_globals: bpy.props.BoolProperty(options={'HIDDEN'})
     scenario_auto_bsp_by_origin: bpy.props.BoolProperty(
         name="Assign BSP by Object Origin",
         default=False,
@@ -4182,6 +4204,7 @@ class NWO_ScenePropertiesGroup(PropertyGroup):
     object_controls_active_index: bpy.props.IntProperty(options=set())
     
     keyframe_sync_active: bpy.props.BoolProperty(options=set())
+    keyframe_sync_animation_index: bpy.props.IntProperty(default=-1, options={'HIDDEN', 'SKIP_SAVE'})
     
     
     forced_animation_compression: bpy.props.EnumProperty(

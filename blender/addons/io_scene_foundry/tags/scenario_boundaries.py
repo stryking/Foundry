@@ -36,6 +36,17 @@ class Settings:
         return cls(tuple(Ceiling(*row) for row in ceilings), None if surfaces is None else tuple(surfaces))
 
 
+class Outlines(dict):
+    """Scenario boundary groups with the original source of each triangle."""
+
+    def __init__(self, sources):
+        self.sources = tuple(sources)
+        grouped = defaultdict(list)
+        for _, identity, triangles in self.sources:
+            grouped[identity].extend(triangles)
+        super().__init__((identity, tuple(triangles)) for identity, triangles in grouped.items())
+
+
 def keys(ceilings):
     """The ordinal distinguishes duplicate authored name/type pairs."""
     counts = defaultdict(int)
@@ -50,13 +61,16 @@ def design_flags(kind):
     return 2 if kind == 1 else 0
 
 
-def surface_values(values):
+def surface_values(values, previous=None):
     if len(values) != len(SURFACES) or any(not isfinite(v) for v in values):
         raise ValueError('Invalid Reach soft-surface thresholds.')
     authored_limits = tuple(item[2] for item in SURFACES)
     limits = struct.unpack('<4f', struct.pack('<4f', *authored_limits))
-    if any(not 0 <= value <= max(limit, authored) for value, limit, authored in zip(values, limits, authored_limits)):
-        raise ValueError('A soft-surface threshold is outside its Reach class limits.')
+    for index, (value, limit, (field, label, authored)) in enumerate(zip(values, limits, SURFACES)):
+        if previous is not None and value == previous[index]:
+            continue
+        if not 0 <= value <= max(limit, authored):
+            raise ValueError(f'{label}: enter a soft-surface threshold between 0 and {authored:g}.')
     return struct.unpack('<4f', struct.pack('<4f', *values))
 
 
@@ -78,7 +92,7 @@ def catalog(path, root, *, design_updates=(), draft_surfaces=None):
     from .structure_ceiling_edit import design_references
 
     generated = {update.path: update.data for update in design_updates}
-    outlines = defaultdict(list)
+    sources = []
     with read_only_tags(), ScenarioDocument(path, tags_root=root, game='reach', must_exist=True) as document:
         settings = read(document)
         seen = set()
@@ -89,7 +103,7 @@ def catalog(path, root, *, design_updates=(), draft_surfaces=None):
             seen.add(file)
             if draft_surfaces is not None and file in draft_surfaces:
                 for surface in draft_surfaces[file]:
-                    outlines[surface.name, surface.kind].extend(surface.triangles)
+                    sources.append((file, (surface.name, surface.kind), surface.triangles))
                 continue
             with TagDocument(file, tags_root=file.parent, game='reach', must_exist=True) as design:
                 if (data := generated.get(file)) is not None:
@@ -97,10 +111,10 @@ def catalog(path, root, *, design_updates=(), draft_surfaces=None):
                 physics = design.required_field(design.tag.root(), 'physics').as_struct()
                 for item in design.block(physics, 'soft ceilings block'):
                     identity = (str(design.value(item, 'name') or ''), design.required_field(item, 'type').options().current)
-                    triangles = outlines[identity]
-                    for tri in design.block(item, 'soft ceiling triangles'):
-                        triangles.append(tuple(tuple(design.value(tri, f'vertex{i}').to_array()) for i in range(3)))
-    return settings, {identity: tuple(triangles) for identity, triangles in outlines.items()}
+                    triangles = tuple(tuple(tuple(design.value(tri, f'vertex{i}').to_array()) for i in range(3))
+                                      for tri in design.block(item, 'soft ceiling triangles'))
+                    sources.append((file, identity, triangles))
+    return settings, Outlines(sources)
 
 
 def stage(document, edit):
@@ -120,7 +134,7 @@ def stage(document, edit):
         raise ValueError('Invalid soft-ceiling override. Keep the authored name, type and row order.')
     surfaces = after.surfaces
     if surfaces is not None and surfaces != before.surfaces:
-        surfaces = surface_values(surfaces)
+        surfaces = surface_values(surfaces, before.surfaces)
     root = document.tag.root()
     rows = document.block(root, 'soft ceilings')
     for index, desired in enumerate(after.ceilings):
@@ -146,6 +160,7 @@ def stage(document, edit):
             block.clear()
         else:
             row = block[0] if len(block) else block[block.add()]
-            for (field, _, _), threshold in zip(SURFACES, surfaces):
-                document.required_field(row, field).set(threshold)
+            for index, ((field, _, _), threshold) in enumerate(zip(SURFACES, surfaces)):
+                if before.surfaces is None or before.surfaces[index] != threshold:
+                    document.required_field(row, field).set(threshold)
     return read(document)

@@ -129,6 +129,8 @@ for _key, _label, _variable, _master in (
 _toggle('FIRST_PERSON', 'First-Person Model', 'render_first_person', games=LATER)
 _toggle('RUN_GAME_SCRIPTS', 'Run Game Scripts', 'run_game_scripts', games=SUPPORTED_GAMES, group='SCENARIO')
 _toggle('CHEAT_AI_IGNORE', 'AI Ignore Player', 'ai_debug_invisible_player', group='CHEATS')
+_toggle('RENDER_SCREEN_EFFECTS', 'Screen Effect Rendering', 'render_screen_effects', games=frozenset({'reach'}))
+_toggle('SCREEN_EFFECTS_DEBUG', 'Screen Effect Diagnostics', 'render_debug_screen_effects', games=frozenset({'reach'}))
 
 _set_dressing_debug = (
     ('RENDER_DECALS', 'Decal Rendering', 'render_decals'),
@@ -151,14 +153,26 @@ _audio_debug = (
     ('AUDIO_ACOUSTICS', 'Acoustic Diagnostics', 'debug_acoustics'),
     ('AUDIO_DEBUG', 'Sound Diagnostics', 'debug_sound'),
     ('AUDIO_CHANNELS', 'Sound Channels', 'debug_sound_channels'),
+    ('AUDIO_CHANNEL_FADEOUT', 'Channel Fadeouts', 'debug_sound_channels_fadeout'),
     ('AUDIO_LOOPING', 'Looping Sounds', 'debug_looping_sound'),
     ('AUDIO_SPATIALIZED', 'Spatialized Sounds', 'debug_sound_spatialized'),
+    ('AUDIO_SPATIALIZED_FADEOUT', 'Spatialized Fadeouts', 'debug_sound_spatialized_fadeout'),
     ('AUDIO_LISTENERS', 'Sound Listeners', 'debug_sound_listeners'),
     ('AUDIO_REVERB', 'Reverb', 'debug_sound_reverb'),
     ('AUDIO_ENVIRONMENT', 'Sound Environment Parameters', 'debug_sound_environment_parameters'),
 )
 AUDIO_DIAGNOSTICS = tuple(action for action, _, _ in _audio_debug)
-for _key, _label, _variable in _audio_debug:
+_audio_mix_debug = (
+    ('AUDIO_PLATFORM_CHANNELS', 'Platform Sound Channels', 'debug_platform_sound_channels'),
+    ('AUDIO_OUTPUT_PEAK', 'Speaker Peak Levels', 'debug_speaker_output_peak'),
+    ('AUDIO_OUTPUT_RMS', 'Speaker RMS Levels', 'debug_speaker_output_rms'),
+    ('AUDIO_SOURCE_STATES', 'Sound Source States', 'debug_display_sources_data_state'),
+    ('AUDIO_MIX_DATA', 'Mix Parameters', 'debug_display_mix_data'),
+    ('AUDIO_REVERB_DATA', 'Reverb Mix Parameters', 'debug_display_reverb_data'),
+    ('AUDIO_CHANNEL_OVERFLOW', 'Channel Overflow', 'debug_sound_channel_overflow'),
+)
+AUDIO_MIX_DIAGNOSTICS = tuple(action for action, _, _ in _audio_mix_debug)
+for _key, _label, _variable in (*_audio_debug, *_audio_mix_debug):
     _toggle(_key, _label, _variable, games=frozenset({'reach'}))
 
 # Tokens match substrings in Reach's native sound channel display.
@@ -302,6 +316,19 @@ def _bsp_prerequisites(game, action):
         master = _toggle_masters.get(parent)
     return tuple(prerequisites)
 
+# Collision query options are independent of the query display switch.
+REACH_COLLISION_FILTERS = (
+    ('COLLISION_STRUCTURE_FILTER', 'Structure', 'flag_structure'),
+    ('COLLISION_INSTANCE_FILTER', 'Instanced Geometry', 'flag_instanced_geometry'),
+    ('COLLISION_OBJECT_FILTER', 'Objects', 'flag_objects'),
+    ('COLLISION_WATER_FILTER', 'Water', 'flag_water'),
+    ('COLLISION_VISIBLE_FILTER', 'Ignore Invisible Surfaces', 'flag_ignore_invisible_surfaces'),
+)
+for _key, _label, _suffix in (*REACH_COLLISION_FILTERS,
+        ('COLLISION_FEATURES', 'Collision Features', 'features'),
+        ('COLLISION_HIT_FACE', 'Fill Hit Surface', 'fill_face')):
+    _toggle(_key, _label, 'collision_debug_' + _suffix, games=frozenset({'reach'}), group='DISPLAY')
+
 # Keep the useful diagnostic families compact in the UI. These are boolean
 # globals from each kit's hs_doc; numeric selectors are not boolean toggles.
 _toggle('THESPIAN_DEBUG', 'Thespian Performances', 'debug_performances',
@@ -319,8 +346,11 @@ AI_DIAGNOSTICS = {
     'Combat & Firing': ('FIRING', 'AI_FIRING_INFO', 'AI_FIRING_INDEX', 'AI_EVALUATIONS',
         'AI_EVALUATIONS_TEXT', 'AI_AIMING', 'AI_SHOOTING', 'AI_BURSTS', 'AI_GRENADES_DEBUG',
         'AI_DANGER_ZONES', 'AI_COMBAT_RANGE', 'AI_DYNAMIC_FIRING_POSITIONS'),
-    'Navigation & Hints': ('AI_SECTORS', 'AI_SECTOR_BSPS', 'AI_NON_WALKABLE', 'AI_LINKS',
+    'Navigation & Hints': ('AI_SECTORS', 'AI_SECTOR_BSPS', 'AI_GIANT_SECTOR_BSPS', 'AI_NON_WALKABLE',
+        'AI_LINKS', 'AI_LINKS_DETAILED',
         'AI_USER_HINTS', 'AI_HINTS', 'AI_HINTS_ALL', 'AI_NAV_HINTS', 'AI_HINTS_DETAILED', 'AI_FLIGHT_HINTS'),
+    'Pathfinding Errors': ('AI_SECTOR_GEOMETRY_ERRORS', 'AI_SECTOR_LINK_ERRORS',
+        'AI_INTERSECTION_LINKS', 'AI_THRESHOLD_LINKS'),
     'Mission AI': ('AI_PATROL_ROUTES', 'AI_PATROL_STATE', 'AI_FORMATIONS', 'THESPIAN_DEBUG'),
     'Dialogue': ('AI_SPEECH', 'AI_DIALOGUE', 'AI_DIALOGUE_QUEUE', 'AI_DIALOGUE_RECORDS'),
 }
@@ -369,7 +399,13 @@ for _key, _label, _suffix, _games in (
     ('AI_DYNAMIC_FIRING_POSITIONS', 'Dynamic Firing Positions', 'dynamic_firing_positions', frozenset({'reach'})),
     ('AI_SECTORS', 'Pathfinding Sectors', 'sectors', GAMES - CORINTH),
     ('AI_SECTOR_BSPS', 'Sector BSPs', 'sector_bsps', GAMES - CORINTH),
+    ('AI_GIANT_SECTOR_BSPS', 'Giant Sector BSPs', 'giant_sector_bsps', frozenset({'reach'})),
     ('AI_LINKS', 'Pathfinding Links', 'links', GAMES - CORINTH),
+    ('AI_LINKS_DETAILED', 'Link Details', 'link_detailed', frozenset({'reach'})),
+    ('AI_SECTOR_GEOMETRY_ERRORS', 'Sector Geometry Errors', 'sector_geometry_errors', frozenset({'reach'})),
+    ('AI_SECTOR_LINK_ERRORS', 'Sector Link Errors', 'sector_link_errors', frozenset({'reach'})),
+    ('AI_INTERSECTION_LINKS', 'Intersection Links', 'intersection_links', frozenset({'reach'})),
+    ('AI_THRESHOLD_LINKS', 'Threshold Links', 'threshold_links', frozenset({'reach'})),
     ('AI_USER_HINTS', 'User Hints', 'user_hints', GAMES),
     ('AI_NAV_HINTS', 'Navigation Hints', 'hints', GAMES),
     ('AI_HINTS_DETAILED', 'Detailed Hints', 'hints_detailed', LATER),
@@ -403,6 +439,8 @@ def _ai_prerequisites(action):
         prerequisites.append('ai_render_evaluations')
     elif action == 'AI_HINTS_DETAILED':
         prerequisites.append('ai_render_hints')
+    elif action == 'AI_LINKS_DETAILED':
+        prerequisites.append('ai_render_links')
     elif action == 'AI_PROP_WEB':
         prerequisites.append('ai_render_props')
     return tuple(prerequisites)

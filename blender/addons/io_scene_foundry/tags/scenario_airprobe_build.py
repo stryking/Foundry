@@ -40,6 +40,8 @@ class Build:
     samples: tuple[Samples, ...]
     unmatched: tuple[str, ...]
     lighting_revision: str = ''
+    zone: tuple[str, int] | None = None
+    unlit: tuple[int, ...] = ()
 
     @property
     def automatic(self):
@@ -58,6 +60,26 @@ def verify(plan):
 
 def baked_rows(tag):
     return tags.block(tag.root(), 'airprobes')
+
+
+def apply_samples(data, sample):
+    fields = baked_rows(data)
+    if sample.baked is None:
+        updates = sample.updates
+    else:
+        fields.clear()
+        for probe in sample.baked:
+            entry = fields[fields.add()]
+            position = entry.field('airprobe position')
+            position.set(type(position.value)(*probe.position))
+            if probe.name:
+                entry.field('airprobe name').set(probe.name)
+            entry.field('manual bsp flags').set(probe.bsp_mask)
+            entry.field('analytical light index').set(probe.analytical_light)
+        updates = ((i, probe.coefficients) for i, probe in enumerate(sample.baked))
+    for index, values in updates:
+        for part, value in zip(fields[index].field('vmf terms').as_array(), values, strict=True):
+            part.field('dual vmf coefficient').set(value)
 
 
 def terms(row):
@@ -207,6 +229,12 @@ def stage(document, plan, *, lightmap_update=None):
     if plan is None or not plan.samples:
         return ()
     verify(plan)
+    if plan.zone is not None:
+        from . import scenario_zone_sets
+        name, mask = plan.zone
+        matches = [row.bsps for row in scenario_zone_sets.catalog(document).sets if row.name == name]
+        if matches != [mask]:
+            raise ValueError(f'{name}: the BSP membership changed. Bake the zone set again.')
     scenario = document.tag.root()
     expected_lightmap = (lightmap_update.path.relative_to(document.tags_root).as_posix()
                          if lightmap_update is not None else plan.lightmap)
@@ -234,24 +262,7 @@ def stage(document, plan, *, lightmap_update=None):
         if tags.reference(document, row, 'lightmap bsp data reference', LIGHTMAP_BSP) != sample.source:
             raise ValueError('A baked BSP binding changed. Run the build again.')
         data, _ = tags.bound_tag(document, sample.source)
-        fields = baked_rows(data)
-        if sample.baked is not None:
-            fields.clear()
-            for probe in sample.baked:
-                fields.add()
-                entry = fields[len(fields) - 1]
-                position = entry.field('airprobe position')
-                position.set(type(position.value)(*probe.position))
-                if probe.name:
-                    entry.field('airprobe name').set(probe.name)
-                entry.field('manual bsp flags').set(probe.bsp_mask)
-                entry.field('analytical light index').set(probe.analytical_light)
-            updates = ((i, probe.coefficients) for i, probe in enumerate(sample.baked))
-        else:
-            updates = sample.updates
-        for index, values in updates:
-            for part, value in zip(fields[index].field('vmf terms').as_array(), values, strict=True):
-                part.field('dual vmf coefficient').set(value)
+        apply_samples(data, sample)
         output(sample.destination, data, LIGHTMAP_BSP)
         assign(row.field('lightmap bsp data reference'), sample.destination)
     if plan.destination != expected_lightmap:

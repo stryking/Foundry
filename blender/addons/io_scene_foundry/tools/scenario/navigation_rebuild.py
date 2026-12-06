@@ -33,6 +33,8 @@ class Job:
     reads: dict
     live: tuple | None = None
     progress: object = None
+    zone_catalog: object = None
+    zone_name: str = ''
 
 
 _executor = _job = None
@@ -57,14 +59,15 @@ def build_for(scene, path):
                                       zlib.decompress(b64decode(item['data'], validate=True)), count, unresolved,
                                       tuple(area) if area is not None else None, links, scope[0] if scope else 0,
                                       tuple(map(tuple, scope[1])) if len(scope) > 1 else (),
-                                      scope[2] if len(scope) > 2 else 0, scope[3] if len(scope) > 3 else False)
+                                      scope[2] if len(scope) > 2 else 0, scope[3] if len(scope) > 3 else False,
+                                      scope[4] if len(scope) > 4 else None)
 
 
 def pack_build(result):
     return result, {
         'metadata': json.dumps((result.stamp, result.inputs, result.dependencies, result.count,
                                 result.unresolved, result.area, result.jump_links, result.bsp_mask, result.covered_areas,
-                                result.requested_bsp_mask, result.all_bsps)),
+                                result.requested_bsp_mask, result.all_bsps, result.rail_links)),
         'data': b64encode(zlib.compress(result.data, level=1)).decode('ascii'),
     }
 
@@ -76,12 +79,13 @@ def accept_saved(scene, path, build):
     before = scene[DRAFT][key].to_dict()
     del scene[DRAFT][key]
     hint_draft = jump_hints.draft_for(scene)
-    hint_targets = hint_draft.rebuild_targets if hint_draft else ''
+    hint_targets = (hint_draft.rebuild_targets, hint_draft.well_rebuild_targets) if hint_draft else None
     draft = navigation_edit.draft_for(scene)
     pending = (draft.rebuild_targets, draft.rebuild_areas, draft.rebuild_shapes)
     if build.area is None and (build.all_bsps or not build.bsp_mask):
         navigation_edit.set_rebuild_needed(draft, False, source=str(path))
         jump_hints.set_rebuild_needed(scene, path, False)
+        jump_hints.set_rebuild_needed(scene, path, False, wells=True)
     elif build.area is not None and not build.unresolved:
         navigation_edit.accept_partial_rebuild(draft, (build.area,), str(path))
     elif build.bsp_mask and not build.unresolved:
@@ -91,7 +95,7 @@ def accept_saved(scene, path, build):
         scene[DRAFT][key] = before
         draft.rebuild_targets, draft.rebuild_areas, draft.rebuild_shapes = pending
         if hint_draft is not None:
-            hint_draft.rebuild_targets = hint_targets
+            hint_draft.rebuild_targets, hint_draft.well_rebuild_targets = hint_targets
 
     return restore
 
@@ -249,14 +253,21 @@ def modal_job(operator, context, event):
             view = matching_view(context, job.path, Path(draft.tags_root))
             if view is None or (view, view.map, view.connections) != job.live:
                 raise ValueError('Live View changed while checking the firing points. Reattach them again.')
+        if job.zone_catalog is not None:
+            from . import zone_sets
+            current = zone_sets.authored_catalog(job.scene, job.path, Path(draft.tags_root), job.reads)
+            if current != job.zone_catalog:
+                raise ValueError('The zone sets changed during the build. Rebuild the selected zone set again.')
         if DRAFT not in job.scene:
             job.scene[DRAFT] = {}
         job.scene[DRAFT][slot(job.path)] = packed
         message = (f'Verified {result.count:,} firing point bindings.' if result.area is not None
                    else f'Built {result.count:,} navigation sectors.')
         if result.bsp_mask:
-            scope = 'BSP(s)' if result.all_bsps else 'active BSP(s)'
+            scope = 'BSP(s)' if result.all_bsps or job.zone_name else 'active BSP(s)'
             message = f'Built {result.count:,} navigation sectors for {result.bsp_mask.bit_count()} {scope}.'
+            if job.zone_name:
+                message = f'{job.zone_name} · {message}'
             if skipped := (result.requested_bsp_mask & ~result.bsp_mask).bit_count():
                 message += f' Sapien skipped {skipped} BSP(s).'
         if result.unresolved:
@@ -285,16 +296,23 @@ def clear(_=None):
     _status = ('', '', False)
 
 
+class NWO_NavigationRebuildZone(bpy.types.PropertyGroup):
+    pass
+
+
 class NWO_OT_RebuildAINavigation(bpy.types.Operator):
     bl_idname = 'nwo.rebuild_ai_navigation'
     bl_label = 'Rebuild AI Navigation'
-    bl_description = 'Build navigation for all or the active BSPs and stage it for Save Scenario Tag'
+    bl_description = 'Build navigation for all BSPs, the active BSPs or a selected zone set'
     bl_options = {'UNDO'}
 
     scope: bpy.props.EnumProperty(name='Scope', items=(
         ('ALL', 'All BSPs', 'Generate pathfinding for all eligible structure BSPs in the scenario'),
         ('CURRENT', 'Current BSPs', 'Generate pathfinding for the active Reach Sapien zone set'),
+        ('ZONE', 'Zone Set', 'Use the selected zone set from the current Blender scenario draft'),
     ), options={'SKIP_SAVE'})
+    zone_choice: bpy.props.StringProperty(name='Zone Set', options={'SKIP_SAVE'})
+    zone_choices: bpy.props.CollectionProperty(type=NWO_NavigationRebuildZone, options={'SKIP_SAVE'})
 
     modal = modal_job
     cancel = cancel_job
@@ -308,21 +326,51 @@ class NWO_OT_RebuildAINavigation(bpy.types.Operator):
                     and objectives.browser(context) is not None and not objectives._catalog.has_separate_ai_tags)
 
     def invoke(self, context, event):
-        return context.window_manager.invoke_props_dialog(self)
+        from . import zone_sets
+
+        self.zone_choices.clear()
+        self.zone_error = ''
+        try:
+            draft = navigation_edit.draft_for(context.scene)
+            path, root = trigger_volumes.source_path(draft.source)
+            reads = save_history.floor_reads(context.scene, path)
+            catalog = zone_sets.authored_catalog(context.scene, path, root, reads)
+            self.picker = context.scene.session_uid, path, catalog
+            for entry in catalog.sets:
+                if entry.name and entry.bsps:
+                    self.zone_choices.add().name = entry.name
+            zones = zone_sets.draft_for(context.scene)
+            active = zone_sets.selected(zones) if zones and zones.source == str(path) else None
+            if self.zone_choice not in self.zone_choices:
+                if active and active.name in self.zone_choices:
+                    self.zone_choice = active.name
+                else:
+                    self.zone_choice = self.zone_choices[0].name if self.zone_choices else ''
+        except (OSError, RuntimeError, ValueError) as exc:
+            self.zone_error = str(exc)
+        return context.window_manager.invoke_props_dialog(self, width=400)
 
     def draw(self, context):
         self.layout.prop(self, 'scope', expand=True)
+        if self.scope == 'ZONE':
+            if self.zone_choices:
+                self.layout.prop_search(self, 'zone_choice', self, 'zone_choices')
+            else:
+                for line in wrap(self.zone_error or 'No named zone sets with structure BSPs.', width=54):
+                    self.layout.label(text=line)
 
     def execute(self, context):
         global _executor
         from ...game import sapien_editor
         from ...game.reach_remote_patch import UnsupportedReachBuild, resolve_tool
+        from . import zone_sets
 
         draft = navigation_edit.draft_for(context.scene)
         try:
             path, root = trigger_volumes.source_path(draft.source)
             if (navigation_edit.collect_changes(context, draft) or context.scene.nwo_objective_draft.pending
-                    or jump_hints.edit_for(context, path, root)):
+                    or jump_hints.edit_for(context, path, root)
+                    or jump_hints.well_hints.edit_for(jump_hints.draft_for(context.scene), path, root)):
                 raise ValueError('Save Scenario Tag before rebuilding AI navigation.')
             reads = save_history.floor_reads(context.scene, path)
             revision = draft.revision
@@ -330,18 +378,31 @@ class NWO_OT_RebuildAINavigation(bpy.types.Operator):
             if project is None or Path(project.project_path, 'tags').resolve() != root:
                 raise ValueError('A navigation build needs the active project’s tags directory.')
             project_path = Path(project.project_path).resolve()
-            view = None
+            view = selected = zone_edit = catalog = None
             if self.scope == 'CURRENT':
                 view = matching_view(context, path, root)
                 if view is None or not sapien_editor.supported(view.session):
                     raise ValueError('Open the scenario in Reach Sapien Live View to rebuild its current BSPs.')
+            elif self.scope == 'ZONE':
+                with save_history.build_snapshot(context.scene, path) as reads:
+                    catalog = zone_sets.authored_catalog(context.scene, path, root, reads)
+                    zone_edit = zone_sets.edit_for(context, path, root)
+                picker = context.scene.session_uid, path, catalog
+                if getattr(self, 'picker', picker) != picker:
+                    raise ValueError('The scenario or zone sets changed. Open the rebuild again.')
+                matches = [(i, entry.bsps) for i, entry in enumerate(catalog.sets)
+                           if entry.name.casefold() == self.zone_choice.casefold()]
+                if not self.zone_choice or len(matches) != 1 or not matches[0][1]:
+                    raise ValueError('Choose a unique zone set with structure BSPs.')
+                selected = matches[0]
             try:
                 sapien = resolve_tool(project_path, 'sapien', 'reach')
             except UnsupportedReachBuild:
-                if view is not None:
+                if view is not None or selected is not None:
                     raise
             else:
-                return self.build_sapien(context, path, root, project_path, sapien, revision, reads, view)
+                return self.build_sapien(context, path, root, project_path, sapien, revision, reads, view,
+                                         selected=selected, zone_edit=zone_edit, catalog=catalog)
             tool = utils.get_tool_type()
             if not Path(project.project_path, f'{tool}.exe').is_file():
                 tool = 'tool' if tool == 'tool_fast' else 'tool_fast'
@@ -366,16 +427,17 @@ class NWO_OT_RebuildAINavigation(bpy.types.Operator):
         job = Job(context.scene, path, revision, cancelled, future, reads)
         return start_job(self, context, job, 'Reach Tool is rebuilding navigation…')
 
-    def build_sapien(self, context, path, root, project_path, executable, revision, reads, view):
+    def build_sapien(self, context, path, root, project_path, executable, revision, reads, view, *,
+                     selected=None, zone_edit=None, catalog=None):
         global _executor
         from ...game import sapien_pathfinding_build
         from .. import game_view
 
-        selection = live = None
+        active_scope = live = None
         message = 'Preparing the private Sapien build…'
         if view is not None:
             session = view.session
-            selection = session._submit_operation(
+            active_scope = session._submit_operation(
                 lambda client, deadline: sapien_pathfinding_build.scope(session, client, deadline), timeout=20)
             live = view, view.map, view.connections
             message = 'Checking the active BSPs…'
@@ -383,16 +445,20 @@ class NWO_OT_RebuildAINavigation(bpy.types.Operator):
         progress = SimpleNamespace(text=message)
 
         def generate():
-            selected = selection.result(23) if selection is not None else None
-            result = sapien_pathfinding_build.build(executable, project_path, root, path, revision, selected,
-                                                    reads, cancelled, scenario_build_logs.progress_callback(progress))
+            scope = active_scope.result(23) if active_scope is not None else selected
+            result = sapien_pathfinding_build.build(executable, project_path, root, path, revision, scope,
+                                                    reads, cancelled, scenario_build_logs.progress_callback(progress),
+                                                    zone_edit=zone_edit)
             return pack_build(result)
 
         if _executor is None:
             _executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix='Foundry Reach Navigation')
-        label = 'All BSP Pathfinding' if view is None else 'Active BSP Pathfinding'
+        zone_name = catalog.sets[selected[0]].name if selected is not None else ''
+        label = (f'Pathfinding for {zone_name}' if zone_name else
+                 'All BSP Pathfinding' if view is None else 'Active BSP Pathfinding')
         future = scenario_build_logs.submit(_executor, label, path, root, cancelled, generate)
-        job = Job(context.scene, path, revision, cancelled, future, reads, live, progress)
+        job = Job(context.scene, path, revision, cancelled, future, reads, live, progress,
+                  zone_catalog=catalog, zone_name=zone_name)
         capture_view = view or matching_view(context, path, root)
         if capture_view is not None:
             game_view.expect_frame_pause(capture_view.session, job.future, timeout=120.)
@@ -767,9 +833,12 @@ def draw(layout, context):
                 box.label(text=f'Sapien skipped {skipped} BSP(s)')
         else:
             box.label(text='Navigation staged for Save Scenario Tag', icon='DOT')
+        if len(data) > 11 and data[11]:
+            box.label(text=f'{data[11]:,} giant rail links generated')
         box.operator('nwo.discard_ai_navigation_build', icon='LOOP_BACK')
         return
-    if navigation_edit.rebuild_needed(draft) or jump_hints.needs_rebuild(context.scene, draft.source):
+    if (navigation_edit.rebuild_needed(draft) or jump_hints.needs_rebuild(context.scene, draft.source)
+            or jump_hints.needs_rebuild(context.scene, draft.source, wells=True)):
         box.label(text='Saved edits need navigation updates', icon='INFO')
     row = box.row(align=True)
     row.operator_context = 'INVOKE_DEFAULT'
@@ -784,7 +853,7 @@ def draw(layout, context):
             box.label(text=line)
 
 
-classes = (NWO_OT_RebuildAINavigation, NWO_OT_CancelAINavigationRebuild, NWO_OT_ReattachAINavigation,
+classes = (NWO_NavigationRebuildZone, NWO_OT_RebuildAINavigation, NWO_OT_CancelAINavigationRebuild, NWO_OT_ReattachAINavigation,
            NWO_OT_DiscardAINavigationBuild,
            NWO_OT_GenerateAINavigationPoints)
 

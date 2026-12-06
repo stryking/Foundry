@@ -13,7 +13,7 @@ from ... import game_capabilities as capabilities
 from ... import startup, object_type_defaults
 from ..bar import draw_lightmap_settings
 from .. import workflow
-from .animation import animation_track_warning
+from .animation import animation_move_targets, animation_track_warning
 import bpy
 
 from ...props.object import IgnoreReason
@@ -359,6 +359,8 @@ def pose_control_label(prop_name: str) -> str:
 
 def pose_control_sections(arm):
     """Include only sidebar sections supported by the active armature."""
+    from ...tools.rigging.face_animation import face_controls
+
     sections = {}
     settings = arm.pose.bones.get('CTRL_settings')
     if settings is not None and arm.mode in {'OBJECT', 'POSE'}:
@@ -384,6 +386,8 @@ def pose_control_sections(arm):
         if hand_keys or any(arm.pose.bones.get(name + side)
                             for name in ('IK_hand.', 'IK_wriste.') for side in ('L', 'R')):
             sections['hands'] = hand_keys
+        if any(face_controls(arm)):
+            sections['face'] = []
     if getattr(arm.data, 'collections_all', arm.data.collections):
         sections['collections'] = []
     return sections
@@ -1103,7 +1107,6 @@ class NWO_FoundryPanelProps(bpy.types.Panel):
         col = box.column()
         col.use_property_split = True
         draw_tag_path(col, nwo, "template_scenario")
-        col.prop(nwo, "scenario_add_globals")
         col.prop(nwo, "scenario_auto_bsp_by_origin")
         col.separator()
         col.label(text="Skies")
@@ -1123,6 +1126,9 @@ class NWO_FoundryPanelProps(bpy.types.Panel):
             row.prop(sky, "path", text="Sky Tag")
             row.operator("nwo.get_tags_list", icon="VIEWZOOM", text="").list_type = "sky_path"
             row.operator("nwo.tag_explore", icon="FILE_FOLDER", text="").prop = "sky_path"
+            row = col.row(align=True)
+            row.operator("nwo.scenario_sky_import", icon='IMPORT')
+            row.operator("nwo.scenario_sky_remove_imported", icon='TRASH')
         col.operator("nwo.scenario_skies_update", text="Update Scenario Skies", icon_value=get_icon_id('sky'))
         
     def draw_decals(self, box: bpy.types.UILayout, nwo):
@@ -2393,6 +2399,8 @@ class NWO_FoundryPanelProps(bpy.types.Panel):
             draw_animator_tools, draw_foot_controls, draw_hand_attachment, draw_pose_control_select,
             draw_pose_section, hand_properties,
         )
+        from ...tools.rigging.face_animation import draw_face_animation
+
         context = self.context
         state = context.scene.nwo
         sections = pose_control_sections(arm)
@@ -2464,6 +2472,8 @@ class NWO_FoundryPanelProps(bpy.types.Panel):
             elif name == 'feet':
                 body.operator('nwo.plant_foot', text='Plant Foot…')
                 draw_foot_controls(body, arm)
+            elif name == 'face':
+                draw_face_animation(body, context, arm)
             elif name == 'hands':
                 keys_by_side = {'L': [], 'R': [], '': []}
                 for key in sections[name]:
@@ -4799,6 +4809,14 @@ class NWO_FoundryPanelProps(bpy.types.Panel):
         col.operator("nwo.new_animation", icon="ADD", text="")
         col.operator("nwo.delete_animation", icon="REMOVE", text="")
         col.operator("nwo.set_animation_name", icon='GREASEPENCIL', text="")
+        col.separator()
+        up_index, down_index = animation_move_targets(context, scene_nwo, use_cached_flags=True)
+        move_up = col.row(align=True)
+        move_up.enabled = up_index is not None
+        move_up.operator("nwo.move_animation", icon='TRIA_UP', text="").direction = 'UP'
+        move_down = col.row(align=True)
+        move_down.enabled = down_index is not None
+        move_down.operator("nwo.move_animation", icon='TRIA_DOWN', text="").direction = 'DOWN'
         col.separator()
         col.operator("nwo.unlink_animation", icon="X", text="")
         col.separator()

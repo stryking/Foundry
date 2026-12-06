@@ -895,12 +895,13 @@ class LegacyExportScene(ExportScene):
             lightprobe_settings = ({source: collect_lightprobe_settings(self, source.stem)
                                     for source in structure_sources}
                                    if self.target_game == 'halo2' else {})
-            if halo2_preservation is not None:
-                halo2_preservation.prepare(structure_sources)
+            if halo2_preservation is not None and not halo2_preservation.prepare(structure_sources):
+                self.halo2_scenario_preservation = None
             halo3_preservation = getattr(self, 'halo3_scenario_preservation', None)
-            if halo3_preservation is not None:
-                halo3_preservation.prepare(structure_sources, design_sources)
-            if self.target_game == 'halo1':
+            if halo3_preservation is not None and not halo3_preservation.prepare(structure_sources, design_sources):
+                self.halo3_scenario_preservation = None
+                self.setup_scenario = True
+            if self.target_game == 'halo1' and self.export_settings.material_export != 'NONE':
                 self.update_halo1_material_emissives()
             def compile_source(source):
                 is_design = source in design_sources
@@ -1494,6 +1495,10 @@ class LegacyExportScene(ExportScene):
                 if getattr(self.scene_settings, 'output_' + kind, False)
             }
             for kind in sorted(outputs):
+                if kind == 'scenario':
+                    if (preservation := getattr(self, 'halo1_scenario_preservation', None)) is not None and preservation.template is not None:
+                        templates[kind] = preservation.template
+                    continue
                 template = getattr(self.scene_settings, 'template_' + kind, '').strip()
                 if not template:
                     continue
@@ -1605,7 +1610,7 @@ class LegacyExportScene(ExportScene):
             except ValueError as error:
                 raise ExportCancelled(f'BSP [{region}]: {error}') from error
 
-    def prepare_halo2_material_emissives(self, allow_localize=True, write_values=True):
+    def prepare_halo2_material_emissives(self, allow_localize=True):
         """Resolve asset shader paths before ASS allocates shader collections."""
         folder = asset_shader_folder(self.scene_settings.sidecar_path, self.data_dir, self.tags_dir)
         requested = {}
@@ -1615,9 +1620,12 @@ class LegacyExportScene(ExportScene):
                 if material is None:
                     continue
                 prop = next((p for p in material.nwo.material_props if p.type == 'emissive'), None)
-                if prop is None:
+                if prop is None or not material.nwo.shader_path.strip():
                     continue
-                source = shader_environment_path(utils.relative_path(material.nwo.shader_path), self.tags_dir, 'halo2')
+                path = utils.relative_path(material.nwo.shader_path)
+                if not self.can_update_material_shader(path):
+                    continue
+                source = shader_environment_path(path, self.tags_dir, 'halo2')
                 values = (float(prop.material_lighting_emissive_power), tuple(prop.material_lighting_emissive_color))
                 if source in requested and requested[source][0] != values:
                     raise ExportCancelled(f'Materials sharing {source} have conflicting emissive power or color')
@@ -1627,14 +1635,13 @@ class LegacyExportScene(ExportScene):
                 raise ExportCancelled('Run a full export to localize Halo 2 emissive shaders and update ASS references')
             target, _ = localize_shader_environment(source, folder, self.tags_dir, 'halo2')
             path = str(target.relative_to(Path(self.tags_dir).resolve()))
-            if write_values:
-                write_material_emissive(path, self.tags_dir, power, color, 'halo2')
+            write_material_emissive(path, self.tags_dir, power, color, 'halo2')
             for material in materials:
                 material.nwo.shader_path = path
 
     def prepare_halo1_material_shaders(self, shader_type):
         """Convert model tags for scenarios; models accept either opaque class."""
-        if shader_type != 'shader_environment':
+        if shader_type != 'shader_environment' or self.export_settings.material_export == 'NONE':
             return {}
         conversions = getattr(self, 'halo1_shader_conversions', {})
         self.halo1_shader_conversions = conversions
@@ -1653,6 +1660,7 @@ class LegacyExportScene(ExportScene):
                         conversions[source] = convert_shader(source, self.tags_dir, '.' + shader_type)
                     except (OSError, RuntimeError, ValueError) as error:
                         raise ExportCancelled(f'{material.name}: could not convert shader: {error}') from error
+                    self.created_material_shader_paths.add((self.tags_dir / conversions[source]).resolve())
                     print(f'--- Converted {source} to {conversions[source]}')
                 material.nwo.shader_path = str(conversions[source])
         return conversions
@@ -1672,6 +1680,8 @@ class LegacyExportScene(ExportScene):
                 if not material.nwo.shader_path.strip():
                     continue
                 tag_path = utils.relative_path(material.nwo.shader_path)
+                if not self.can_update_material_shader(tag_path):
+                    continue
                 shader_path = shader_environment_path(tag_path, self.tags_dir, 'halo1')
                 key = str(shader_path).casefold()
                 values = (float(prop.material_lighting_emissive_power),
@@ -1744,6 +1754,9 @@ class LegacyExportScene(ExportScene):
                         f'{source.name}: shader name {material.name!r} has multiple selected paths. '
                         'Run a full export to distinguish these shaders in JMS')
                 wanted = next(iter(paths))
+                if shader_type == 'shader_environment' and wanted.suffix.lower() == '.shader_model':
+                    # Material export can be disabled, which prevents conversion to an environment shader.
+                    wanted = INVALID_SHADER_PATH
                 original_name = name
                 if wanted == INVALID_SHADER_PATH or wanted in conversions.values():
                     # Persist the resolved name for later Tags Only exports.
@@ -1761,6 +1774,7 @@ class LegacyExportScene(ExportScene):
                 expected[name] = wanted
                 # Model JMS has no face-side flags; update the selected shader.
                 if (shader_type == 'shader_model' and Path(wanted).suffix.lower() == '.shader_model'
+                        and self.can_update_material_shader(wanted)
                         and (name in self.halo1_two_sided_shaders or original_name in self.halo1_two_sided_shaders)):
                     with TagDocument(wanted, tags_root=self.tags_dir, game='halo1', must_exist=True) as shader:
                         properties = shader.required_field(shader.tag.root(), 'properties').as_struct()
@@ -1972,7 +1986,12 @@ class LegacyExportScene(ExportScene):
             if not bound:
                 scenario.ensure_structure_bsps(bsp_paths)
             if (structure_sources and 'structure' in self.export_tag_types
-                    and not bound and not self.limit_bsps_to_selection and not self.export_settings.preserve_non_asset_bsps):
+                    and (not bound or self.target_game in {'halo1', 'halo2'})
+                    and not self.limit_bsps_to_selection and not getattr(self, 'limit_perms_to_selection', False)
+                    and getattr(self.export_settings, 'export_mode', None) != 'TAGS'
+                    and not getattr(self.scene_settings, 'export_visible_only', False)
+                    and not getattr(self.scene_settings, 'export_selected_only', False)
+                    and not self.export_settings.preserve_non_asset_bsps):
                 scenario.retain_structure_bsps(bsp_paths)
             if design_paths:
                 scenario.set_structure_designs(design_paths)
@@ -1990,6 +2009,7 @@ class LegacyExportScene(ExportScene):
                             str(utils.relative_path(seams)).replace('/', '\\').casefold())):
                         scenario.set_reference(scenario.tag.root(), 'structure seams', None)
             if is_new:
+                self.setup_scenario = True
                 scenario.create_default_profile()
                 scenario.set_scenario_type(self.scene_settings.scenario_type)
         print(f'--- Wrote {destination}')
@@ -3374,11 +3394,13 @@ def export_legacy_asset(context, asset_name, asset_path, scene_settings, export_
         export.get_initial_export_objects()
         ensure_asset_marker(path, data, scene_settings)
         export.map_halo_properties()
+        export.export_materials()
         if project.game == 'halo1' and not single_animation and scene_settings.asset_type == 'scenario':
             export.prepare_halo1_material_shaders('shader_environment')
         if project.game == 'halo2':
             export.prepare_halo2_water()
-            export.prepare_halo2_material_emissives(write_intermediates, write_tags)
+            if write_tags and export_settings.material_export != 'NONE':
+                export.prepare_halo2_material_emissives(write_intermediates)
         if write_intermediates:
             # Legacy serializers apply a shared deterministic order without tag templates.
             foundry_output.operation_stage("Building export scene", mapped, built)
@@ -3407,10 +3429,7 @@ def export_legacy_asset(context, asset_name, asset_path, scene_settings, export_
             warnings_before_tags = len(export.warnings)
             # Classic scenario compilation creates the scenario tag later in
             # write_tags, so it cannot be opened during preprocessing.
-            from .halo3_scenario import template_path as halo3_scenario_template
-            classic_scenario = (scene_settings.asset_type == 'scenario'
-                                and (project.game in {'halo1', 'halo2'}
-                                     or halo3_scenario_template(export) is not None))
+            classic_scenario = scene_settings.asset_type == 'scenario'
             if project.game != 'halo1' and not classic_scenario:
                 export.preprocess_tags()
             export.write_tags(single_animation, postprocess=True)

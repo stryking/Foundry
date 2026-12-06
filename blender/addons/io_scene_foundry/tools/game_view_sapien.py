@@ -13,6 +13,7 @@ from ..game import sapien_authoring as authoring
 from ..game.object_transform import key, same_pose
 from ..game.sapien_edit_status import Phase, Readiness, ReloadRequired, Status, issue
 from ..scenario_object_identity import ObjectIdentifier
+from ..tags import scenario_mission_dialogue as dialogue_tags, scenario_performances as performance_tags
 
 
 LIGHT_GROUPS_PENDING = 'Finish syncing device groups before applying light assignments.'
@@ -26,6 +27,7 @@ FEATURES = {
     'objectives': ('AI objectives', 'objective_error'),
     'navigation': ('AI navigation', 'navigation_error'),
     'jumps': ('Jump and climb hints', 'jump_error'),
+    'outline_hints': ('Outline hints', 'outline_error'),
     'air_hints': ('Flight and spline hints', 'air_error'),
     'patrols': ('AI patrols', 'patrol_error'),
     'cues': ('AI cues', 'cue_error'),
@@ -98,8 +100,9 @@ class Controller:
         self.ai = Sampler(self)
         from .game_view_sapien_navigation import Sampler as NavigationSampler
         self.navigation = NavigationSampler(self)
-        from .game_view_sapien_jump_hints import Sampler as JumpSampler
+        from .game_view_sapien_jump_hints import OutlineSampler, Sampler as JumpSampler
         self.jumps = JumpSampler(self)
+        self.outline_hints = OutlineSampler(self)
         from .game_view_sapien_script_points import Sampler as ScriptPointSampler
         self.script_points = ScriptPointSampler(self)
         from .game_view_sapien_mission import Sampler as MissionSampler
@@ -168,6 +171,18 @@ class Controller:
             # delayed opening of the objective browser can change disk data.
             if 'objectives' not in state: state['objectives'] = authoring.Objectives(session, root, source)
             state['objectives'].check()
+            if 'interpolator_reference' not in state:
+                from ..tags import scenario_interpolators, scenario_world_references
+                path = scenario_world_references.read_reference(state['objectives'].document, 'interpolators')
+                state['interpolator_reference'] = path, scenario_interpolators.file_stamp(root, path)
+            if 'sound_effect_reference' not in state:
+                from ..tags import scenario_sound_effects, scenario_world_references
+                document = state['objectives'].document
+                try:
+                    path = scenario_world_references.read_reference(document, 'sound effect collection') or scenario_sound_effects.project_default(document)
+                    state['sound_effect_reference'] = path, scenario_sound_effects.stamp(root, path)
+                except (OSError, ValueError):
+                    state['sound_effect_reference'] = '', None
             from ..game.sapien_objects import Placements as ObjectPlacements
             if 'placements' not in state: state['placements'] = ObjectPlacements(session, root, source, state['objectives'], state['objects'])
             state['placements'].check()
@@ -224,6 +239,9 @@ class Controller:
         return self.future is not None and not self.job_is_preview
 
     def save_readiness(self, feature, matches):
+        if feature == 'objectives':
+            return self.readiness.for_save(busy=self.authoring_busy, settled=not self.dirty,
+                                           matches=matches, error=self.objective_error)
         sampler = getattr(self, feature)
         return self.readiness.for_save(busy=self.authoring_busy,
                                        settled=not sampler.dirty, matches=matches, error=sampler.error)
@@ -232,17 +250,25 @@ class Controller:
         """A cached diagnostic snapshot. UI drawing performs no game queries."""
         return tuple((name, entry) for name, entry in self.readiness.features.items() if entry.actionable)
 
+    def restore_previews(self, context):
+        try:
+            self.attachments.restore(context, self.view.scene)
+            if context.scene == self.view.scene and context.view_layer:
+                self.navigation.clear_preview(context)
+                from .scenario import cue_frames, cues
+                cue_frames.restore(cues.draft_for(context.scene))
+                from .scenario import script_point_frames, script_points
+                script_point_frames.restore_saved(script_points.draft_for(context.scene))
+        except ReferenceError:
+            pass  # Blender may have disposed the old scene during a file load.
+
     def close(self):
         self.closed = True
         self.decorators.cancel_sync()
         self.decorators.cancel_rebuild()
         if self.future is not None: self.future.cancel()
         import bpy
-        try:
-            if bpy.context.scene == self.view.scene and bpy.context.view_layer:
-                self.navigation.clear_preview(bpy.context)
-        except ReferenceError:
-            pass  # Blender may have disposed the old scene during a file load.
+        self.restore_previews(bpy.context)
         if writer := self.state.get('performances'):
             try:
                 self.session._submit_operation(lambda client, deadline: writer.playback('STOP', None, client, deadline), timeout=8)
@@ -264,6 +290,7 @@ class Controller:
         self.ai.restore()
         self.navigation.restore()
         self.jumps.restore()
+        self.outline_hints.restore()
         self.script_points.restore()
         self.mission.restore()
         self.titles.restore()
@@ -291,10 +318,8 @@ class Controller:
         self.triggers.restore()
         self.clusters.restore()
         self.placements.restore()
-        self.attachments.request.clear()
-        self.attachments.candidates = ()
-        self.attachments.targets = ()
-        self.attachments.next_tick = 0.
+        import bpy
+        self.attachments.restore(bpy.context, self.view.scene)
 
     def tick(self, context):
         if self.closed or self.failed: return
@@ -335,14 +360,23 @@ class Controller:
                     if result.get('objective_error') is not None:self.objective_error=result['objective_error']
                     if result.get('ai_submitted'):
                         self.ai.acknowledged(result['ai_ids'], result['ai_error'], result['action_error'])
+                    if result.get('actor_frame') is not None:
+                        self.ai.frame_actors(context, *result['actor_frame'])
                     if result.get('retry_ai'):self.ai.dependencies_changed()
                     self.navigation.error = result.get('navigation_error', '')
                     self.jumps.error = result.get('jump_error', '')
+                    self.outline_hints.error = result.get('outline_error', '')
                     self.script_points.error = result.get('script_point_error', '')
                     self.mission.error = result.get('mission_error', '')
                     self.titles.error = result.get('title_error', '')
                     self.mission_dialogue.error = result.get('mission_dialogue_error', '')
                     self.performances.error = result.get('performance_error', '')
+                    if result.get('retry_dialogue'):
+                        self.mission_dialogue.sent = None
+                        self.mission_dialogue.dirty = True
+                    if result.get('retry_performance_dialogue'):
+                        self.performances.sent = None
+                        self.performances.dirty = True
                     self.players.error = result.get('player_error', '')
                     self.decals.error = result.get('decal_error', '')
                     self.decorators.error = result.get('decorator_error', '')
@@ -354,6 +388,9 @@ class Controller:
                     self.lights.error = result.get('light_error', '')
                     self.cubemaps.error = result.get('cubemap_error', '')
                     self.airprobes.error = result.get('airprobe_error', '')
+                    if result.get('retry_airprobes'):
+                        self.airprobes.sent = None
+                        self.airprobes.dirty = True
                     self.boundaries.settings_error = result.get('boundary_error', '')
                     if result.get('ceiling_serial') == self.boundaries.serial:
                         self.boundaries.collision_error = result['ceiling_error']
@@ -371,6 +408,9 @@ class Controller:
                     self.patrols.error = result.get('patrol_error', '')
                     self.air_hints.error = result.get('air_error', '')
                     self.cues.error = result.get('cue_error', '')
+                    if result.get('retry_cues'):
+                        self.cues.sent = None
+                        self.cues.dirty = True
                     if result.get('retry_objectives'):self.dirty=True
                     self.triggers.error = result.get('trigger_error', '')
                     if result.get('retry_flocks') and self.flocks.error:
@@ -393,14 +433,21 @@ class Controller:
                     self.script_points.consume_preview(context, result['script_frame_preview'])
                 if isinstance(result, dict) and 'navigation_frame_preview' in result:
                     self.navigation.consume_preview(context, result['navigation_frame_preview'])
+                if isinstance(result, dict) and 'boundary_marker_preview' in result:
+                    from .scenario import multiplayer_placements
+                    multiplayer_placements.consume_preview(context, self, result['boundary_marker_preview'])
                 if isinstance(result, dict) and 'trigger_frame_preview' in result:
                     self.triggers.consume_preview(context, result['trigger_frame_preview'])
                 if isinstance(result, dict) and 'patrol_frame_preview' in result:
                     self.patrols.consume_preview(context, result['patrol_frame_preview'])
+                if isinstance(result, dict) and 'spawn_frame_preview' in result:
+                    self.ai.consume_preview(context, result['spawn_frame_preview'])
                 if isinstance(result, dict) and 'cue_inspection' in result:
                     self.cues.preview.consume(result['cue_inspection'])
                     if context.screen:
                         for area in context.screen.areas:area.tag_redraw()
+                if isinstance(result, dict) and 'cue_frames' in result:
+                    self.cues.consume_frames(context, result['cue_frames'])
                 if isinstance(result, dict) and 'location_preview' in result:
                     snapshot, text = result['location_preview']
                     if snapshot == self.locations.sent and not self.locations.dirty:
@@ -428,6 +475,7 @@ class Controller:
             return
         triggers = self.triggers.tick(context)
         jumps = self.jumps.tick(context)
+        outline_hints = self.outline_hints.tick(context)
         script_points = self.script_points.tick(context)
         mission = self.mission.tick(context)
         mission_dialogue = self.mission_dialogue.tick(context)
@@ -528,9 +576,9 @@ class Controller:
         from .haloscript_transform import SCENARIO_OBJECT, sample, transforming
         if now >= self.next_scan:
             self.next_scan = now + 1.
-            markers = [o for o in scene.objects if o.type == 'EMPTY' and o.nwo.marker_type == SCENARIO_OBJECT
-                       and not o.nwo.get('runtime_read_only', False)
-                       and key(o.nwo.scenario_object_source_scenario) == key(self.source)]
+            from .scenario import object_edits
+            markers = [o for o in object_edits.markers(scene, self.root)
+                       if key(o.nwo.scenario_object_source_scenario) == key(self.source)]
             marker_ids = {o.session_uid: marker_identity(o) for o in markers}
             identities = Counter(marker_ids.values())
             previous_uids = self.markers.keys()
@@ -623,7 +671,8 @@ class Controller:
         samples = {
             'wetness': wetness, 'skies': skies, 'spawn_settings': spawn_settings, 'locations': locations,
             'cues': cues, 'objectives': objective, 'transforms': transforms or None, 'ai': ai_catalog,
-            'squad_action': replace_squad, 'navigation': navigation, 'jumps': jumps, 'script_points': script_points,
+            'squad_action': replace_squad, 'navigation': navigation, 'jumps': jumps, 'outline_hints': outline_hints,
+            'script_points': script_points,
             'mission': mission, 'players': players, 'decals': decals, 'decorators': decorators, 'flocks': flocks,
             'neuticles': neuticles, 'lights': lights, 'cubemaps': cubemaps, 'airprobes': airprobes,
             'boundaries': boundaries, 'ceilings': ceiling_collision, 'scavenger': scavenger, 'zone_sets': zone_sets,
@@ -632,46 +681,71 @@ class Controller:
             'mission_dialogue': mission_dialogue,
         }
         requested = tuple(name for name, sample in samples.items() if sample is not None)
+        from .scenario import multiplayer_placements
+        boundary_marker = multiplayer_placements.preview_request(context, self, now)
+
+        def with_boundary_preview(result, deadline):
+            # Continuous object edits still need to refresh the selected marker.
+            if boundary_marker and deadline - time.monotonic() > .1:
+                result['boundary_marker_preview'] = multiplayer_placements.preview_center(
+                    self.state.get('placements'), boundary_marker, deadline)
+            return result
+
         if not requested and not releases:
             if self.decorators.submit_rebuild():
                 return
             cue_request=self.cues.preview.poll(context)
-            decal_watch=self.decals.watch()
+            cue_frames = self.cues.frame_request(context, now)
+            decal_watch=('decals' in self.state or not self.decals.error) and self.decals.watch()
             watch_edit=self.decals.sent if decal_watch else None
+            watch_error=self.decals.error if decal_watch else ''
             decorator_watch=self.decorators.watch()
             decorator_watch_edit=self.decorators.sent if decorator_watch else None
             frame_request = self.script_points.preview_request(context, now)
             navigation_frames = self.navigation.preview_request(context, now)
             trigger_frames = self.triggers.preview_request(context, now)
             patrol_frames = self.patrols.preview_request(context, now)
-            if (preview_ids or cue_request or decal_watch or decorator_watch or frame_request
-                    or navigation_frames or trigger_frames or patrol_frames):
+            spawn_frame = self.ai.preview_request(context, now)
+            if (preview_ids or cue_request or cue_frames or decal_watch or decorator_watch or frame_request
+                    or navigation_frames or trigger_frames or patrol_frames or spawn_frame or boundary_marker):
                 from ..game.sapien_attachments import preview
                 from .game_view_sapien_cues import inspect_request
+                check_decorator_watch = self.decorators.begin_sync() if decorator_watch else None
                 def inspect(client,deadline):
                     result={}
                     if preview_ids:result['attachment_preview']=preview(self.state['placements'],preview_ids,deadline)
                     if cue_request:result['cue_inspection']=inspect_request(self.state,cue_request,deadline)
+                    if cue_frames:result['cue_frames']=self.cues.inspect_frames(cue_frames,deadline)
                     if frame_request:result['script_frame_preview']=self.script_points.inspect(frame_request,deadline)
                     if navigation_frames:result['navigation_frame_preview']=self.navigation.inspect(navigation_frames,deadline)
                     if trigger_frames:result['trigger_frame_preview']=self.triggers.inspect_preview(trigger_frames,deadline)
                     if patrol_frames:result['patrol_frame_preview']=self.patrols.inspect_preview(patrol_frames,deadline)
+                    if spawn_frame:result['spawn_frame_preview']=self.ai.inspect_preview(spawn_frame,deadline)
                     if decal_watch:
                         from ..game.sapien_decals import Decals
                         from ..game.sapien_objective_tree import PendingEdit
+                        from ..game.sapien_sync_native import DataChanged
                         try:
-                            if 'decals' not in self.state:self.state['decals']=Decals(self.session,self.root,self.source,deadline)
-                            result['decal_refresh']=self.state['decals'].apply(watch_edit,deadline)
-                        except PendingEdit as exc:result.update(decal_refresh='',decal_error=issue(exc, 'Decals pending: '))
+                            if 'decals' not in self.state:
+                                self.state['decals'] = Decals(self.session, self.root, self.source, deadline)
+                            message, error = self.state['decals'].watch(watch_edit, watch_error, deadline)
+                            result.update(decal_refresh=message, decal_error=error)
+                        except (PendingEdit, DataChanged) as exc:
+                            result.update(decal_refresh='', decal_error=issue(exc, 'Decals pending: '))
                     if decorator_watch:
                         from ..game.sapien_decorators import Decorators, edit_issue
                         from ..game.sapien_objective_tree import PendingEdit
                         from ..game.sapien_sync_native import DataChanged
                         try:
+                            check_decorator_watch()
                             if 'decorators' not in self.state:self.state['decorators']=Decorators(self.session,self.root,self.source,deadline)
-                            result['decorator_refresh']=self.state['decorators'].apply(decorator_watch_edit,deadline)
+                            result['decorator_refresh']=self.state['decorators'].apply(
+                                decorator_watch_edit, deadline, check_cancel=check_decorator_watch)
+                        except CancelledError:
+                            # The streaming generation still needs a check after painting.
+                            pass
                         except (PendingEdit, DataChanged) as exc:result.update(decorator_refresh='',decorator_error=edit_issue(exc))
-                    return result
+                    return with_boundary_preview(result, deadline)
                 checked = tuple(name for name, active in (('decals', decal_watch), ('decorators', decorator_watch)) if active)
                 self.submit(inspect, timeout=120 if checked else 2, features=checked,
                             preview=not checked and (not cue_request or not cue_request[2]))
@@ -679,6 +753,7 @@ class Controller:
         state, session, root, source = self.state, self.session, self.root, self.source
         pending_navigation = self.navigation.error
         pending_jumps = self.jumps.error
+        pending_outlines = self.outline_hints.error
         pending_script_points = self.script_points.error
         pending_mission = self.mission.error
         pending_titles = self.titles.error
@@ -715,9 +790,11 @@ class Controller:
             objective_error = pending_objective
             objective_ready = False
             action_error = ''
+            actor_frame = None
             structure = False
             navigation_error = pending_navigation if navigation is None else ''
             jump_error = pending_jumps if jumps is None else ''
+            outline_error = pending_outlines if outline_hints is None else ''
             script_point_error = pending_script_points if script_points is None else ''
             mission_error = pending_mission if mission is None else ''
             title_error = pending_titles if titles is None else ''
@@ -755,10 +832,14 @@ class Controller:
                 from ..game.sapien_sync_native import DataChanged
                 from ..game.sapien_triggers import AnchorPending
                 from ..game.sapien_performances import SceneryReferencePending, SceneryPlaybackPending
+                from ..game.sapien_reference_frames import PlacementAnchorPending
                 try: statuses.append(state['placements'].apply(placements, deadline, physics_moves=physics_moves, edited_ids=edited_ids))
                 except (PendingEdit, DataChanged) as exc:
                     placement_error = issue(exc, 'Object placements pending: ')
                     placement_error.waits_for_trigger = isinstance(exc, AnchorPending)
+                    placement_error.waits_for_frame = isinstance(exc, PlacementAnchorPending)
+                    if placement_error.waits_for_frame:
+                        placement_error.reference_anchor = exc.identifier.encode()
                     placement_error.waits_for_performance = isinstance(exc, SceneryReferencePending)
                     placement_error.waits_for_scenery_playback = isinstance(exc, SceneryPlaybackPending)
             if scavenger is not None:
@@ -784,8 +865,7 @@ class Controller:
                 from ..game.sapien_spawn_settings import SpawnSettings
                 try:
                     if 'spawn_settings' not in state:
-                        state['spawn_settings'] = SpawnSettings(session, source, spawn_settings.before,
-                                                                state['placements'].palette_loader)
+                        state['spawn_settings'] = SpawnSettings(session, source, state['placements'].palette_loader)
                     statuses.append(state['spawn_settings'].apply(spawn_settings, deadline, client=client))
                 except ValueError as exc:
                     spawn_settings_error = issue(exc, 'Scenario settings pending: ')
@@ -800,10 +880,11 @@ class Controller:
             if skies is not None:
                 from ..game.sapien_skies import SkySettings
                 try:
-                    desired_sky, baseline_sky = skies
+                    desired_sky, baseline_sky, slots, baseline_slots, saved_slots = skies
                     if 'skies' not in state:
-                        state['skies'] = SkySettings(session, source, baseline_sky, state['placements'].palette_loader)
-                    message, sky_error = state['skies'].apply(desired_sky, deadline)
+                        state['skies'] = SkySettings(session, source, baseline_sky, state['placements'].palette_loader,
+                                                     slots=baseline_slots)
+                    message, sky_error = state['skies'].apply_draft(desired_sky, slots, saved_slots, deadline)
                     statuses.append(message)
                 except (OSError, RuntimeError, ValueError) as exc:
                     sky_error = issue(exc, 'Sky settings pending. ')
@@ -821,9 +902,18 @@ class Controller:
                 from ..game.sapien_objective_tree import PendingEdit
                 from ..game.sapien_sync_native import DataChanged
                 try:
-                    if 'jumps' not in state: state['jumps'] = JumpHints(session, root, source, state['objectives'])
+                    if 'jumps' not in state: state['jumps'] = JumpHints(session, state['objectives'])
                     statuses.append(state['jumps'].apply(jumps, deadline))
                 except (PendingEdit, DataChanged) as exc: jump_error = issue(exc, 'Navigation hints pending: ')
+            if outline_hints is not None:
+                from ..game.sapien_outline_hints import OutlineHints
+                from ..game.sapien_sync_native import DataChanged
+                try:
+                    if 'outline_hints' not in state:
+                        state['outline_hints'] = OutlineHints(session, state['objectives'])
+                    statuses.append(state['outline_hints'].apply(outline_hints, deadline))
+                except (OSError, ValueError, OverflowError, DataChanged) as exc:
+                    outline_error = issue(exc, 'Outline hints pending: ')
             if ai_catalog is not None:
                 from ..game.sapien_objective_tree import PendingEdit
                 try: state['ai'].adopt_baseline(ai_catalog['baseline'])
@@ -833,10 +923,11 @@ class Controller:
             if decals is not None:
                 from ..game.sapien_decals import Decals
                 from ..game.sapien_objective_tree import PendingEdit
+                from ..game.sapien_sync_native import DataChanged
                 try:
                     if 'decals' not in state: state['decals'] = Decals(session, root, source, deadline)
                     statuses.append(state['decals'].apply(decals, deadline))
-                except PendingEdit as exc: decal_error = issue(exc, 'Decals pending: ')
+                except (PendingEdit, DataChanged) as exc: decal_error = issue(exc, 'Decals pending: ')
             if decorators is not None:
                 from ..game.sapien_decorators import Decorators, edit_issue
                 from ..game.sapien_objective_tree import PendingEdit
@@ -885,12 +976,15 @@ class Controller:
             if airprobes is not None:
                 from ..game.sapien_airprobes import Airprobes
                 from ..game.sapien_sync_native import DataChanged
+                from ..tags.scenario_airprobes import AirprobeInUse
                 try:
                     if 'airprobes' not in state:
                         state['airprobes'] = Airprobes(session, root, source)
-                    statuses.append(state['airprobes'].apply(airprobes, deadline))
+                    live_placements = getattr(state.get('placements'), 'model', None)
+                    statuses.append(state['airprobes'].apply(airprobes, deadline, live_placements=live_placements))
                 except (ValueError, DataChanged) as exc:
                     airprobe_error = issue(exc)
+                    airprobe_error.waits_for_placement = isinstance(exc, AirprobeInUse)
             if ceiling_collision is not None:
                 from ..game.sapien_boundaries import Boundaries
                 from ..game.sapien_ceiling_collision import Collision
@@ -925,10 +1019,14 @@ class Controller:
             if players is not None:
                 from ..game.sapien_players import Players
                 from ..game.sapien_objective_tree import PendingEdit
+                from ..game.sapien_sync_native import DataChanged
                 try:
                     if 'players' not in state: state['players'] = Players(session, root, source, deadline)
                     statuses.append(state['players'].apply(players, deadline))
-                except PendingEdit as exc: player_error = issue(exc, 'Player definitions pending: ')
+                except (PendingEdit, DataChanged) as exc:
+                    if getattr(session.process, 'sapien_sync_uncertain', False):
+                        raise
+                    player_error = issue(exc, 'Player definitions pending: ')
             if mission is not None:
                 from ..game.sapien_mission import Mission
                 from ..game.sapien_objective_tree import PendingEdit
@@ -951,9 +1049,12 @@ class Controller:
                 try:
                     if 'mission_dialogue' not in state:
                         state['mission_dialogue'] = MissionDialogue(session, root, source)
-                    statuses.append(state['mission_dialogue'].apply(mission_dialogue, deadline))
+                    casts = state.get('performances')
+                    uses = performance_tags.dialogue_uses(casts.current) if casts is not None else None
+                    statuses.append(state['mission_dialogue'].apply(mission_dialogue, deadline, performance_uses=uses))
                 except (OSError, ValueError) as exc:
                     mission_dialogue_error = issue(exc, 'Mission dialogue pending: ')
+                    mission_dialogue_error.waits_for_performance = isinstance(exc, dialogue_tags.MissingPerformanceLine)
             if script_points is not None:
                 from ..game.sapien_script_points import ScriptPoints
                 from ..game.sapien_objective_tree import PendingEdit
@@ -994,9 +1095,17 @@ class Controller:
                         palette = getattr(state.get('placements'), 'palette_loader', None)
                         state['performances'] = Performances(session, performances.before, deadline,
                                                             root=root, source=source, palettes=palette)
-                    performance_error = state['performances'].apply(performances, deadline)
-                except ValueError as exc:
+                    writer = state['performances']
+                    added = performance_tags.dialogue_uses(performances.after) - performance_tags.dialogue_uses(writer.current)
+                    if added:
+                        if 'mission_dialogue' not in state:
+                            from ..game.sapien_mission_dialogue import MissionDialogue
+                            state['mission_dialogue'] = MissionDialogue(session, root, source)
+                        dialogue_tags.require_performance_lines(added, state['mission_dialogue'].names)
+                    performance_error = writer.apply(performances, deadline)
+                except (OSError, ValueError) as exc:
                     performance_error = issue(exc)
+                    performance_error.waits_for_dialogue = isinstance(exc, dialogue_tags.MissingPerformanceLine)
             if ai_catalog is not None and not ai_error:
                 from ..game.sapien_objective_tree import PendingEdit
                 from ..game.sapien_sync_native import DataChanged
@@ -1021,7 +1130,11 @@ class Controller:
                 nonlocal zone_set_error, zone_blocked, trigger_error
                 from ..game.sapien_zone_sets import ZoneSets
                 try:
-                    if 'zone_sets' not in state:state['zone_sets'] = ZoneSets(session, root, source, deadline, state.get('triggers'))
+                    if 'zone_sets' not in state:
+                        def sky_slots():
+                            writer = state.get('skies')
+                            return writer.slots if writer is not None else None
+                        state['zone_sets'] = ZoneSets(session, root, source, deadline, state.get('triggers'), sky_slots=sky_slots)
                     edit, action, undo = zone_sets
                     if state.get('trigger_bind_error') and edit:
                         desired = {row.uid: row.name for row in edit.after.sets}
@@ -1124,7 +1237,12 @@ class Controller:
                     action_error = 'Finish pending route edits before re-placing a squad.'
                 else:
                     from ..game.sapien_objective_tree import PendingEdit
-                    try: statuses.append(state['ai'].action(client, deadline, replace_squad))
+                    try:
+                        answer = state['ai'].action(client, deadline, replace_squad)
+                        if replace_squad['mode'] == 'FRAME':
+                            actor_frame = replace_squad, answer
+                        else:
+                            statuses.append(answer)
                     except PendingEdit as exc: action_error = issue(exc, 'AI placement pending: ')
             if replace_squad is not None and not action_error and (ai_catalog is None or ai_error or navigation_error):
                 action_error = ai_error or navigation_error or 'Wait for AI placement data before placing the squad.'
@@ -1151,23 +1269,35 @@ class Controller:
                         _, value, handle = pending
                         if state['objects'].wake(client, deadline, value, handle, allowed=allowed):
                             physics_moves.pop(identity, None)
-            status = decorator_error or decal_error or flock_error or neuticle_error or light_error or cubemap_error or airprobe_error or boundary_error or ceiling_error or objective_error or cue_error or air_error or patrol_error or designer_error or zone_set_error or placement_error or trigger_error or cluster_error or jump_error or script_point_error or mission_error or title_error or location_error or spawn_settings_error or sky_error or wetness_error or player_error or navigation_error or ai_error or action_error or next((s for s in statuses if s), '')
+            status = decorator_error or decal_error or flock_error or neuticle_error or light_error or cubemap_error or airprobe_error or boundary_error or ceiling_error or objective_error or cue_error or air_error or patrol_error or designer_error or zone_set_error or placement_error or trigger_error or cluster_error or jump_error or outline_error or script_point_error or mission_error or title_error or location_error or spawn_settings_error or sky_error or wetness_error or player_error or navigation_error or ai_error or action_error or next((s for s in statuses if s), '')
             attachment_preview = {}
             if preview_ids and not placement_error:
                 from ..game.sapien_attachments import preview
                 attachment_preview = preview(state['placements'], preview_ids, deadline)
-            return dict(status=mission_dialogue_error or status or transform_error,
+            result = dict(status=mission_dialogue_error or status or transform_error, actor_frame=actor_frame,
                         mission_dialogue_error=mission_dialogue_error, ai_ids=tuple(ai_updates), ai_error=ai_error, action_error=action_error,
+                        retry_dialogue=performances is not None and not performance_error and getattr(mission_dialogue_error, 'waits_for_performance', False),
+                        retry_performance_dialogue=mission_dialogue is not None and not mission_dialogue_error and getattr(performance_error, 'waits_for_dialogue', False),
                         transform_error=transform_error,
                         objective_error=objective_error if objective is not None else None,
-                        ai_submitted=ai_catalog is not None, navigation_error=navigation_error, jump_error=jump_error, trigger_error=trigger_error, cluster_error=cluster_error, placement_error=placement_error, structure=structure,
+                        ai_submitted=ai_catalog is not None, navigation_error=navigation_error, jump_error=jump_error,
+                        outline_error=outline_error, trigger_error=trigger_error, cluster_error=cluster_error,
+                        placement_error=placement_error, structure=structure,
                         retry_flocks=triggers is not None and not trigger_error and flocks is None,
+                        retry_airprobes=airprobes is None and placements is not None and not placement_error
+                                        and getattr(airprobe_error, 'waits_for_placement', False),
                         retry_triggers=triggers is None and placements is not None and not placement_error
                                        and getattr(trigger_error, 'waits_for_placement', False),
                         retry_placements=(triggers is not None and not trigger_error
                                           and getattr(placement_error, 'waits_for_trigger', False)
                                           or performances is not None and not performance_error
-                                          and getattr(placement_error, 'waits_for_performance', False)),
+                                          and getattr(placement_error, 'waits_for_performance', False)
+                                          or getattr(placement_error, 'waits_for_frame', False)
+                                          and any(edit is not None and not error for edit, error in (
+                                              (script_points, script_point_error), (ai_catalog, ai_error),
+                                              (objective, objective_error), (navigation, navigation_error),
+                                              (jumps, jump_error), (cues, cue_error), (patrols, patrol_error),
+                                              (outline_hints, outline_error)))),
                         cubemap_error=cubemap_error, airprobe_error=airprobe_error, boundary_error=boundary_error, scavenger_error=scavenger_error, location_error=location_error, spawn_settings_error=spawn_settings_error, sky_error=sky_error, title_error=title_error, performance_error=performance_error,
                         ceiling_serial=ceiling_collision.serial if ceiling_collision else None,
                         ceiling_error=ceiling_error, ceiling_accepted=ceiling_accepted,
@@ -1180,9 +1310,11 @@ class Controller:
                         retry_ai=bool(ai_error and getattr(ai_error, 'phase', Phase.PENDING) == Phase.PENDING
                                       and (objective_ready or navigation is not None and not navigation_error)),
                         designer_blocked=designer_blocked,zone_blocked=zone_blocked,
+                        retry_cues=bool(cue_error and (ai_catalog is not None and not ai_error or placements is not None and not placement_error)),
                         retry_designers=bool(designer_error and (ai_catalog is not None and not ai_error or placements is not None and not placement_error)),
                         retry_zones=bool(zone_set_error and designer_zones is not None and not designer_error),attachment_preview=attachment_preview)
-        long_jobs = {'objectives', 'cues', 'air_hints', 'patrols', 'designer_zones', 'zone_sets', 'navigation', 'jumps',
+            return with_boundary_preview(result, deadline)
+        long_jobs = {'objectives', 'cues', 'air_hints', 'patrols', 'designer_zones', 'zone_sets', 'navigation', 'jumps', 'outline_hints',
                      'placements', 'ai', 'players', 'decals', 'decorators', 'lights', 'airprobes', 'performances',
                      'skies', 'wetness', 'ceilings'}
         medium_jobs = {'clusters', 'script_points', 'mission', 'mission_dialogue', 'flocks', 'titles', 'locations', 'spawn_settings'}
